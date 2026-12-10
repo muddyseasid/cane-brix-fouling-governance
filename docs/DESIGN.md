@@ -13,25 +13,27 @@
 
 ## 2. 模块分层与无环依赖（DAG）
 
-系统划分为 7 个物理隔离的子包，跨模块仅允许导入公开门面 `types.py`、`api.py` 与 `__init__.py`：
+系统划分为 8 个物理隔离的子包，跨模块仅允许导入公开门面 `types.py`、`api.py` 与 `__init__.py`：
 
 ```text
 Layer 0 (无内部依赖)
-  ├── evap_version_db       SQLite WAL 规则版本、幂等账本与快照持久化
+  ├── evap_version_db       SQLite WAL 规则版本、幂等账本、快照与治理留据持久化
   └── pan_stream_loader     因果水位围栏、洗罐/填充/哨兵零贡献掩码与规范排序
 
 Layer 1
   ├── syrup_brix_norm       依赖: pan_stream_loader.types, evap_version_db.types
-  └── invert_bias_gate      依赖: pan_stream_loader.types, evap_version_db.types
+  ├── invert_bias_gate      依赖: pan_stream_loader.types, evap_version_db.types
+  └── tube_governance       依赖: pan_stream_loader.types, evap_version_db.types
 
 Layer 2
   └── calandria_merge       依赖: syrup_brix_norm.types, invert_bias_gate.types, evap_version_db.types
+                              (治理权重以纯 Mapping[str, float] 入参传入，不引入新依赖)
 
 Layer 3
   └── fouling_grad_sched    依赖: calandria_merge.types, evap_version_db.types
 
 Layer 4
-  └── brix_invariant_bench  依赖: 上述 6 个模块的公开门面
+  └── brix_invariant_bench  依赖: 上述 7 个模块的公开门面
 
 Top-Level Coordination
   └── orchestrator.py -> http_api.py / cli.py
@@ -54,17 +56,27 @@ Top-Level Coordination
 
 ### 3.3 跨模块规则版本传播与状态隔离
 
-`EvaporatorOrchestrator` 在初始化、注册新版本与回滚时，统一向 `SyrupBrixNormalizer`、`InvertBiasGate`、`CalandriaMerger` 和 `FoulingGradScheduler` 四个下游模块传播最新 `RuleVersion`：
+`EvaporatorOrchestrator` 在初始化、注册新版本与回滚时，统一向 `SyrupBrixNormalizer`、`InvertBiasGate`、`CalandriaMerger`、`FoulingGradScheduler` 与 `TubeGovernance` 五个下游模块传播最新 `RuleVersion`：
 
-- `CalandriaMerger` 与 `FoulingGradScheduler` 按 `rule_version` 分桶隔离内存状态，并拒绝任何携带过时版本号的增量或中间矩。
+- `CalandriaMerger`、`FoulingGradScheduler` 与 `TubeGovernance` 按 `rule_version` 分桶隔离内存状态，并拒绝任何携带过时版本号的增量或中间矩。
 - `EvapVersionStore` 使用 `BEGIN IMMEDIATE` 写事务与 `lock_rev` 乐观锁防止并发覆盖，通过 `pan_ledger(batch_key)` 主键实现重复提交幂等去重。
+- `EvaporatorOrchestrator` 以可重入锁串行化 `submit_batch` / `retract_batch` / `rollback_version` 的跨模块读-改-写临界区：多批并发重放（相同 `batch_key`）只产生一次提交，重复提交返回既有摘要且不重复累加；合并态整数加法天然满足交换律，健康流下并发 distinct 批次与顺序提交的终态比特级一致。
 
-### 3.4 有界流式内存模型
+### 3.4 加热管束治理（离群管束自适应降权与酸解预警裁定）
 
-`CalandriaMerger` 仅维护按效罐键控的固定大小 `ScaledMomentTuple` 累加器（空间复杂度 `O(E)`，典型 `E = 5`），不保留历史原始采样明细，确保长流处理下峰值内存随单批规模稳定受控。
+`TubeGovernance` 针对**持续性亚阈转化糖漂移**（低于 `invert_spike_limit` 隔离阈、高于 `engage_fraction × limit` 治理介入位的慢性酸解信号）按加热管束分片维护有界状态机（`STABLE → WATCH → SUPPRESSED`）：
+
+- **因果逐条权重**：每条活跃采样的治理权重仅依赖其所属管束在该采样之前的状态，对固定规范观测序完全确定；洗罐/填充/哨兵/未来水位掩码行零贡献，绝不更新治理状态。急性超限尖峰仍由 `InvertBiasGate` 隔离，治理通过 `skip_reading_ids` 跳过，避免双计。
+- **估计保护与预警证据同源耦合**：降权保护传热/结垢估值的同时，加权证据流 `evidence += excess × weight` 驱动酸解预警。强压（`strong`）迅速零权，证据流被节流，预警延误；轻压（`light`）权重下限高、永不压制，预警及时但估值持续被污染；均衡（`balanced`）先累积足够证据触发预警、随即完全压制，两项验收同时达标。
+- **系统裁定并留据**：`BrixInvariantBench.run_governance_adjudication` 在标准 150 条校准窗（清洁流 vs 注入持续异常的同源流）上实测各候选策略的两项验收指标——传热/结垢估值相对基准的最大偏差、酸解预警延迟读数——`adjudicate_suppression_profiles` 裁定双达标且传热偏差最小者，全部候选指标、判定与理由写入 `AdjudicationRecord` 并幂等持久化至 `governance_adjudications` 表。
+- **告警联动结垢对账**：治理状态随每批提交/撤回在同一事务内写入 `governance_snapshots`，断流续跑时与结垢快照一并精确恢复；`GET /api/v1/evaporator/governance` 输出管束状态、预警与所在效罐 `theta` 的联动视图，`run_governance_reconcile` 校验退化条件对拍、状态往返一致性与联动完整性。
+
+### 3.5 有界流式内存模型
+
+`CalandriaMerger` 仅维护按效罐键控的固定大小 `ScaledMomentTuple` 累加器（空间复杂度 `O(E)`，典型 `E = 5`），不保留历史原始采样明细；`TubeGovernance` 每版本每管束仅保存 O(1) 计数/衰减状态（`O(V × T)`，典型 `T = 4`），预警记录每管束至多一条。长流处理下峰值内存随单批规模稳定受控，治理引入的时延与内存开销由 `run_governance_overhead_bench` 对照未治理基线核验（P95 时延与峰值内存均在放宽预算内）。
 
 ## 4. Phase-2 演进预留挂钩
 
 1. **混合动态微批打包对齐**：在 `PanStreamLoader.slice_micro_batches` 已有 `pad_to_multiple` 基础上，后续可扩展多效罐异构采样率联合打包策略，仍复用同一零贡献掩码契约。
 2. **灰度双版本影子回滚隔离**：`CalandriaMerger` 与 `FoulingGradScheduler` 已具备按 `version_id` 隔离的双槽字典，后续可在 `EvaporatorOrchestrator` 中挂载影子分支，并行评估候选规则版本而无需改动持久化表结构。
-3. **离群管束自适应降权与增量对账快照**：`InvertBiasGate` 输出的 `TubeWeightEntry` 与 `EvapVersionStore.fouling_snapshots` 的摘要字段已预留管束粒度元数据，后续可接入滑动衰减降权与增量 Merkle 摘要导出。
+3. ~~离群管束自适应降权与增量对账快照~~（已实现）：`tube_governance` 子包落地了离群管束自适应降权（§3.4），治理快照随批次事务落盘、裁定记录幂等留据；后续可在 `governance_snapshots` 摘要字段上扩展增量 Merkle 校验证明导出。

@@ -7,6 +7,7 @@ from .invert_bias_gate import InvertBiasGate
 from .orchestrator import BatchAlignmentReceipt, EvaporatorOrchestrator
 from .pan_stream_loader import PanReading, PanStreamLoader
 from .syrup_brix_norm import SyrupBrixNormalizer
+from .tube_governance import SuppressionProfile, TubeGovernance
 
 __all__ = [
     "BatchAlignmentReceipt",
@@ -21,7 +22,9 @@ __all__ = [
     "PanStreamLoader",
     "RuleVersion",
     "ScaledMomentTuple",
+    "SuppressionProfile",
     "SyrupBrixNormalizer",
+    "TubeGovernance",
     "create_http_server",
     "generate_synthetic_stream",
 ]

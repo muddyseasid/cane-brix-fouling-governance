@@ -24,6 +24,8 @@ ROUTE_TABLE = [
     {"method": "POST", "path": "/api/v1/evaporator/rollback", "summary": "Roll back active rule version and isolate stale state"},
     {"method": "POST", "path": "/api/v1/evaporator/retract", "summary": "Retract a committed late-shard batch cleanly"},
     {"method": "POST", "path": "/api/v1/evaporator/versions", "summary": "Register and activate a new evaporator rule version"},
+    {"method": "GET", "path": "/api/v1/evaporator/governance", "summary": "Query tube-bundle governance state and adjudication evidence"},
+    {"method": "POST", "path": "/api/v1/evaporator/governance/adjudicate", "summary": "Adjudicate suppression profiles and persist the evidence record"},
 ]
 
 
@@ -71,6 +73,15 @@ class EvaporatorRouter:
                 seed = int(query.get("seed", ["9904"])[0])
                 count = max(10, min(500, count))
                 return HTTPStatus.OK, self._orch.run_reconcile(sample_count=count, seed=seed)
+
+            if upper_method == "GET" and path == "/api/v1/evaporator/governance":
+                return HTTPStatus.OK, self._orch.get_governance_status()
+
+            if upper_method == "POST" and path == "/api/v1/evaporator/governance/adjudicate":
+                payload = self._decode_json(body)
+                count = int(payload.get("sample_count", 150))
+                count = max(150, min(600, count))
+                return HTTPStatus.OK, self._orch.run_governance_adjudication(sample_count=count)
 
             if upper_method == "POST" and path == "/api/v1/evaporator/batches":
                 payload = self._decode_json(body)

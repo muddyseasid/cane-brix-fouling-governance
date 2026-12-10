@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -11,6 +12,7 @@ from .fouling_grad_sched import FoulingGradScheduler
 from .invert_bias_gate import InvertBiasGate
 from .pan_stream_loader import PanReading, PanStreamLoader
 from .syrup_brix_norm import SyrupBrixNormalizer
+from .tube_governance import SuppressionProfile, TubeGovernance, profile_by_name
 
 
 @dataclass(frozen=True)
@@ -29,6 +31,8 @@ class BatchAlignmentReceipt:
     global_fouling_grad: float
     theta_by_effect: dict[str, float]
     digest: str
+    suppressed_shards: tuple[str, ...] = field(default_factory=tuple)
+    governance_warnings: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -44,13 +48,19 @@ class BatchAlignmentReceipt:
             "global_fouling_grad": round(self.global_fouling_grad, 12),
             "theta_by_effect": {k: round(v, 12) for k, v in sorted(self.theta_by_effect.items())},
             "digest": self.digest,
+            "suppressed_shards": list(self.suppressed_shards),
+            "governance_warnings": self.governance_warnings,
         }
 
 
 class EvaporatorOrchestrator:
     """End-to-end coordinator propagating rule versions across all seven evaporator modules."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(
+        self,
+        db_path: str | Path = ":memory:",
+        governance_profile: SuppressionProfile | None = None,
+    ) -> None:
         self._store = EvapVersionStore(db_path)
         active = self._store.get_active_version()
         self._loader = PanStreamLoader()
@@ -58,11 +68,17 @@ class EvaporatorOrchestrator:
         self._gate = InvertBiasGate(active)
         self._merger = CalandriaMerger(active)
         self._scheduler = FoulingGradScheduler(active)
+        self._governance = TubeGovernance(active, profile=governance_profile)
+        self._io_lock = threading.RLock()
         self._hydrate_active_snapshot(active)
 
     @property
     def store(self) -> EvapVersionStore:
         return self._store
+
+    @property
+    def governance(self) -> TubeGovernance:
+        return self._governance
 
     def close(self) -> None:
         self._store.close()
@@ -75,6 +91,11 @@ class EvaporatorOrchestrator:
         else:
             self._merger.switch_rule(rule)
             self._scheduler.switch_rule(rule, clear_pending=True)
+        gov_payload = self._store.get_latest_governance_state(rule.version_id)
+        if gov_payload is not None:
+            self._governance.restore_state(rule, gov_payload)
+        else:
+            self._governance.switch_rule(rule)
 
     def _propagate_rule(self, rule: RuleVersion) -> None:
         """Propagate an active RuleVersion across normalizer, gate, merger, and scheduler."""
@@ -82,6 +103,7 @@ class EvaporatorOrchestrator:
         self._gate.update_rule(rule)
         self._merger.switch_rule(rule)
         self._scheduler.switch_rule(rule, clear_pending=True)
+        self._governance.switch_rule(rule)
 
     def register_and_activate_rule(
         self,
@@ -103,119 +125,131 @@ class EvaporatorOrchestrator:
         watermark_ts: float | None = None,
         expected_lock_rev: int | None = None,
     ) -> BatchAlignmentReceipt:
-        """Align, gate, merge, step, and persist one evaporator batch idempotently."""
-        active = self._store.get_active_version()
-        lock_rev = active.lock_rev if expected_lock_rev is None else expected_lock_rev
+        """Align, gate, govern, merge, step, and persist one evaporator batch idempotently."""
+        with self._io_lock:
+            active = self._store.get_active_version()
+            lock_rev = active.lock_rev if expected_lock_rev is None else expected_lock_rev
 
-        existing = self._store.get_batch(batch_key)
-        if existing is not None:
-            snap = self._store.get_latest_snapshot(existing.rule_version)
-            theta = snap.theta_by_effect if snap else self._scheduler.current_state().theta_by_effect
+            existing = self._store.get_batch(batch_key)
+            if existing is not None:
+                snap = self._store.get_latest_snapshot(existing.rule_version)
+                theta = snap.theta_by_effect if snap else self._scheduler.current_state().theta_by_effect
+                return BatchAlignmentReceipt(
+                    batch_key=existing.batch_key,
+                    rule_version=existing.rule_version,
+                    lock_rev=active.lock_rev,
+                    is_duplicate=True,
+                    watermark_ts=existing.watermark_ts,
+                    active_count=existing.active_count,
+                    masked_count=existing.masked_count,
+                    isolated_count=0,
+                    future_fenced_count=0,
+                    global_fouling_grad=self._merger.global_weighted_gradient(),
+                    theta_by_effect=theta,
+                    digest=existing.digest,
+                    suppressed_shards=self._governance.suppressed_shards(),
+                    governance_warnings=0,
+                )
+
+            if self._merger.rule.version_id != active.version_id:
+                self._propagate_rule(active)
+                self._hydrate_active_snapshot(active)
+
+            window = self._loader.ingest_batch(batch_key, raw_readings, watermark_ts=watermark_ts)
+            norm_res = self._normalizer.normalize_window(window)
+            gate_rep = self._gate.evaluate_window(window)
+            prev_gov_backup = self._governance.export_state()
+            isolated_ids = {a.reading_id for a in gate_rep.alerts}
+            gov_rep = self._governance.observe_window(window, isolated_ids)
+            delta_map = self._merger.build_batch_delta(norm_res, gate_rep, gov_rep.weights_by_reading)
+
+            prev_raw_backup = self._merger.export_raw_tuples()
+            prev_theta_backup = self._scheduler.current_state().theta_by_effect
+
+            merged_states = self._merger.apply_delta(delta_map)
+            step_res = self._scheduler.compute_aligned_theta(merged_states)
+            delta_payload = {eff: tup.to_dict() for eff, tup in sorted(delta_map.items())}
+            raw_states = self._merger.export_raw_tuples()
+
+            try:
+                entry, snap = self._store.commit_batch_and_snapshot(
+                    batch_key=batch_key,
+                    rule_version=active.version_id,
+                    expected_lock_rev=lock_rev,
+                    watermark_ts=window.watermark_ts,
+                    active_count=window.report.active_count,
+                    masked_count=window.report.total_masked,
+                    delta_payload=delta_payload,
+                    effect_states=raw_states,
+                    theta_by_effect=step_res.theta_by_effect,
+                    governance_payload=self._governance.export_state(),
+                )
+            except Exception:
+                self._merger.restore_from_snapshot(active, prev_raw_backup)
+                self._scheduler.restore_version_theta(active, prev_theta_backup)
+                self._governance.restore_state(active, prev_gov_backup)
+                raise
+
             return BatchAlignmentReceipt(
-                batch_key=existing.batch_key,
-                rule_version=existing.rule_version,
-                lock_rev=active.lock_rev,
-                is_duplicate=True,
-                watermark_ts=existing.watermark_ts,
-                active_count=existing.active_count,
-                masked_count=existing.masked_count,
-                isolated_count=0,
-                future_fenced_count=0,
-                global_fouling_grad=self._merger.global_weighted_gradient(),
-                theta_by_effect=theta,
-                digest=existing.digest,
-            )
-
-        if self._merger.rule.version_id != active.version_id:
-            self._propagate_rule(active)
-            self._hydrate_active_snapshot(active)
-
-        window = self._loader.ingest_batch(batch_key, raw_readings, watermark_ts=watermark_ts)
-        norm_res = self._normalizer.normalize_window(window)
-        gate_rep = self._gate.evaluate_window(window)
-        delta_map = self._merger.build_batch_delta(norm_res, gate_rep)
-
-        prev_raw_backup = self._merger.export_raw_tuples()
-        prev_theta_backup = self._scheduler.current_state().theta_by_effect
-
-        merged_states = self._merger.apply_delta(delta_map)
-        step_res = self._scheduler.compute_aligned_theta(merged_states)
-        delta_payload = {eff: tup.to_dict() for eff, tup in sorted(delta_map.items())}
-        raw_states = self._merger.export_raw_tuples()
-
-        try:
-            entry, snap = self._store.commit_batch_and_snapshot(
-                batch_key=batch_key,
-                rule_version=active.version_id,
-                expected_lock_rev=lock_rev,
-                watermark_ts=window.watermark_ts,
-                active_count=window.report.active_count,
-                masked_count=window.report.total_masked,
-                delta_payload=delta_payload,
-                effect_states=raw_states,
+                batch_key=entry.batch_key,
+                rule_version=entry.rule_version,
+                lock_rev=snap.lock_rev,
+                is_duplicate=entry.is_duplicate,
+                watermark_ts=entry.watermark_ts,
+                active_count=entry.active_count,
+                masked_count=entry.masked_count,
+                isolated_count=gate_rep.isolated_count,
+                future_fenced_count=window.report.future_fenced,
+                global_fouling_grad=self._merger.global_weighted_gradient(merged_states.values()),
                 theta_by_effect=step_res.theta_by_effect,
+                digest=entry.digest,
+                suppressed_shards=gov_rep.suppressed_shards,
+                governance_warnings=len(gov_rep.warnings),
             )
-        except Exception:
-            self._merger.restore_from_snapshot(active, prev_raw_backup)
-            self._scheduler.restore_version_theta(active, prev_theta_backup)
-            raise
-
-        return BatchAlignmentReceipt(
-            batch_key=entry.batch_key,
-            rule_version=entry.rule_version,
-            lock_rev=snap.lock_rev,
-            is_duplicate=entry.is_duplicate,
-            watermark_ts=entry.watermark_ts,
-            active_count=entry.active_count,
-            masked_count=entry.masked_count,
-            isolated_count=gate_rep.isolated_count,
-            future_fenced_count=window.report.future_fenced,
-            global_fouling_grad=self._merger.global_weighted_gradient(merged_states.values()),
-            theta_by_effect=step_res.theta_by_effect,
-            digest=entry.digest,
-        )
 
     def retract_batch(self, batch_key: str, expected_lock_rev: int | None = None) -> dict[str, Any]:
         """Retract a late or faulty committed batch via exact integer delta subtraction."""
-        active = self._store.get_active_version()
-        lock_rev = active.lock_rev if expected_lock_rev is None else expected_lock_rev
-        entry = self._store.get_batch(batch_key)
-        if entry is None:
-            raise ValueError(f"Unknown batch_key: {batch_key}")
-        if entry.status == "RETRACTED":
-            return {
-                "batch_key": batch_key,
-                "rule_version": entry.rule_version,
-                "already_retracted": True,
-                "lock_rev": active.lock_rev,
-                "theta_by_effect": self._scheduler.current_state().theta_by_effect,
+        with self._io_lock:
+            active = self._store.get_active_version()
+            lock_rev = active.lock_rev if expected_lock_rev is None else expected_lock_rev
+            entry = self._store.get_batch(batch_key)
+            if entry is None:
+                raise ValueError(f"Unknown batch_key: {batch_key}")
+            if entry.status == "RETRACTED":
+                return {
+                    "batch_key": batch_key,
+                    "rule_version": entry.rule_version,
+                    "already_retracted": True,
+                    "lock_rev": active.lock_rev,
+                    "theta_by_effect": self._scheduler.current_state().theta_by_effect,
+                }
+            delta_tuples = {
+                eff: ScaledMomentTuple.from_dict(raw)
+                for eff, raw in sorted(entry.delta_payload.items())
             }
-        delta_tuples = {
-            eff: ScaledMomentTuple.from_dict(raw)
-            for eff, raw in sorted(entry.delta_payload.items())
-        }
-        prev_raw = self._merger.export_raw_tuples()
-        prev_theta = self._scheduler.current_state().theta_by_effect
-        merged_states = self._merger.retract_delta(delta_tuples)
-        step_res = self._scheduler.compute_aligned_theta(merged_states)
-        try:
-            res = self._store.mark_batch_retracted(
-                batch_key=batch_key,
-                expected_lock_rev=lock_rev,
-                updated_effect_states=self._merger.export_raw_tuples(),
-                updated_theta=step_res.theta_by_effect,
-            )
-        except Exception:
-            self._merger.restore_from_snapshot(active, prev_raw)
-            self._scheduler.restore_version_theta(active, prev_theta)
-            raise
-        return {
-            "batch_key": res.batch_key,
-            "rule_version": res.rule_version,
-            "already_retracted": res.already_retracted,
-            "lock_rev": res.new_lock_rev,
-            "theta_by_effect": step_res.theta_by_effect,
-        }
+            prev_raw = self._merger.export_raw_tuples()
+            prev_theta = self._scheduler.current_state().theta_by_effect
+            merged_states = self._merger.retract_delta(delta_tuples)
+            step_res = self._scheduler.compute_aligned_theta(merged_states)
+            try:
+                res = self._store.mark_batch_retracted(
+                    batch_key=batch_key,
+                    expected_lock_rev=lock_rev,
+                    updated_effect_states=self._merger.export_raw_tuples(),
+                    updated_theta=step_res.theta_by_effect,
+                    governance_payload=self._governance.export_state(),
+                )
+            except Exception:
+                self._merger.restore_from_snapshot(active, prev_raw)
+                self._scheduler.restore_version_theta(active, prev_theta)
+                raise
+            return {
+                "batch_key": res.batch_key,
+                "rule_version": res.rule_version,
+                "already_retracted": res.already_retracted,
+                "lock_rev": res.new_lock_rev,
+                "theta_by_effect": step_res.theta_by_effect,
+            }
 
     def rollback_version(
         self,
@@ -223,17 +257,18 @@ class EvaporatorOrchestrator:
         expected_lock_rev: int | None = None,
     ) -> dict[str, Any]:
         """Roll back active rule version, restoring its clean snapshot and isolating stale state."""
-        res = self._store.rollback_to_version(target_version_id, expected_lock_rev=expected_lock_rev)
-        self._propagate_rule(res.active_version)
-        self._hydrate_active_snapshot(res.active_version)
-        return {
-            "previous_version": res.previous_version,
-            "active_version": res.active_version.version_id,
-            "lock_rev": res.active_version.lock_rev,
-            "isolated_stale_batches": res.isolated_stale_batches,
-            "restored_snapshot_id": res.restored_snapshot.snapshot_id if res.restored_snapshot else None,
-            "theta_by_effect": self._scheduler.current_state().theta_by_effect,
-        }
+        with self._io_lock:
+            res = self._store.rollback_to_version(target_version_id, expected_lock_rev=expected_lock_rev)
+            self._propagate_rule(res.active_version)
+            self._hydrate_active_snapshot(res.active_version)
+            return {
+                "previous_version": res.previous_version,
+                "active_version": res.active_version.version_id,
+                "lock_rev": res.active_version.lock_rev,
+                "isolated_stale_batches": res.isolated_stale_batches,
+                "restored_snapshot_id": res.restored_snapshot.snapshot_id if res.restored_snapshot else None,
+                "theta_by_effect": self._scheduler.current_state().theta_by_effect,
+            }
 
     def get_status(self) -> dict[str, Any]:
         active = self._store.get_active_version()
@@ -251,7 +286,65 @@ class EvaporatorOrchestrator:
             "theta_by_effect": self._scheduler.current_state().theta_by_effect,
             "global_fouling_grad": self._merger.global_weighted_gradient(states.values()),
             "latest_digest": latest_snap.digest if latest_snap else "",
+            "governance": self._governance.status_summary(),
         }
+
+    def get_governance_status(self) -> dict[str, Any]:
+        """Return tube-bundle governance state, alert-fouling linkage, and adjudication evidence."""
+        with self._io_lock:
+            active = self._store.get_active_version()
+            theta = self._scheduler.current_state().theta_by_effect
+            linkage = []
+            for sid, st in self._governance.shard_states().items():
+                linkage.append(
+                    {
+                        "tube_shard_id": sid,
+                        "status": st.status,
+                        "warned": st.warned,
+                        "anomalous_seen": st.anomalous_seen,
+                        "effect_ids": list(st.effect_ids),
+                        "theta_by_effect": {eff: theta.get(eff) for eff in st.effect_ids},
+                    }
+                )
+            return {
+                "governance": self._governance.status_summary(),
+                "alert_fouling_linkage": linkage,
+                "adjudication": self._store.get_latest_adjudication(active.version_id),
+            }
+
+    def run_governance_adjudication(self, sample_count: int = 150) -> dict[str, Any]:
+        """Adjudicate suppression profiles, persist the evidence record, and apply the verdict."""
+        with self._io_lock:
+            active = self._store.get_active_version()
+            bench = BrixInvariantBench(active)
+            record = bench.run_governance_adjudication(count=max(150, sample_count))
+            persisted = self._store.record_governance_adjudication(active.version_id, record.to_dict())
+            if record.all_criteria_met and record.chosen_profile is not None:
+                self._governance.set_profile(profile_by_name(record.chosen_profile))
+            payload = record.to_dict()
+            payload["persistence"] = persisted
+            return payload
+
+    def run_governance_reconcile(self) -> dict[str, Any]:
+        """Reconcile governed alignment, resume round-trip, and alert-fouling linkage."""
+        with self._io_lock:
+            active = self._store.get_active_version()
+            bench = BrixInvariantBench(active)
+            parity = bench.run_governance_parity_suite(self._governance.profile)
+            exported = self._governance.export_state()
+            probe = TubeGovernance(active)
+            probe.restore_state(active, exported)
+            roundtrip_ok = probe.export_state() == exported
+            linkage = self.get_governance_status()["alert_fouling_linkage"]
+            all_consistent = parity.all_passed and roundtrip_ok
+            return {
+                "rule_version": active.version_id,
+                "profile": self._governance.profile.name,
+                "parity": parity.to_dict(),
+                "state_roundtrip_ok": roundtrip_ok,
+                "alert_fouling_linkage": linkage,
+                "all_consistent": all_consistent,
+            }
 
     def run_reconcile(self, sample_count: int = 60, seed: int = 9904) -> dict[str, Any]:
         """Run live cross-split parity check under the active rule version."""

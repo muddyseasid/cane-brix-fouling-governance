@@ -36,6 +36,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_replay.add_argument("--items", type=int, default=75, help="Sample stream length")
 
+    p_govern = sub.add_parser(
+        "govern",
+        help="Adjudicate calandria tube-bundle suppression profiles and verify governance alignment",
+    )
+    p_govern.add_argument("--items", type=int, default=150, help="Calibration stream length")
+
     p_serve = sub.add_parser("serve", help="Start pure-stdlib HTTP alignment API server")
     p_serve.add_argument("--host", default="127.0.0.1", help="Bind host")
     p_serve.add_argument("--port", type=int, default=8000, help="Bind port")
@@ -68,6 +74,12 @@ def run_cli_command(argv: Sequence[str] | None = None) -> tuple[int, dict[str, A
             result = orch.run_fault_replay(sample_count=max(20, args.items))
             code = 0 if result["all_checks_passed"] else 1
             return code, result
+
+        if args.command == "govern":
+            adjudication = orch.run_governance_adjudication(sample_count=max(150, args.items))
+            reconcile = orch.run_governance_reconcile()
+            ok = adjudication["all_criteria_met"] and reconcile["all_consistent"]
+            return (0 if ok else 1), {"adjudication": adjudication, "reconcile": reconcile}
 
         if args.command == "serve":
             server = create_http_server(orch, host=args.host, port=args.port)

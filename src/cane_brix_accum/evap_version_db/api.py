@@ -53,6 +53,17 @@ CREATE TABLE IF NOT EXISTS fouling_snapshots (
     digest TEXT NOT NULL, created_ts REAL NOT NULL,
     FOREIGN KEY (rule_version) REFERENCES evap_rule_versions(version_id)
 );
+CREATE TABLE IF NOT EXISTS governance_snapshots (
+    snapshot_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_version TEXT NOT NULL,
+    lock_rev INTEGER NOT NULL, governance_json TEXT NOT NULL,
+    digest TEXT NOT NULL, created_ts REAL NOT NULL,
+    FOREIGN KEY (rule_version) REFERENCES evap_rule_versions(version_id)
+);
+CREATE TABLE IF NOT EXISTS governance_adjudications (
+    adjudication_id INTEGER PRIMARY KEY AUTOINCREMENT, rule_version TEXT NOT NULL,
+    record_json TEXT NOT NULL, digest TEXT NOT NULL, created_ts REAL NOT NULL,
+    FOREIGN KEY (rule_version) REFERENCES evap_rule_versions(version_id)
+);
 """
 
 
@@ -154,6 +165,7 @@ class EvapVersionStore:
         watermark_ts: float, active_count: int, masked_count: int,
         delta_payload: dict[str, Any], effect_states: dict[str, dict[str, Any]],
         theta_by_effect: dict[str, float],
+        governance_payload: dict[str, Any] | None = None,
     ) -> tuple[BatchLedgerEntry, FoulingSnapshot]:
         now = time.time()
         with self._lock:
@@ -194,6 +206,14 @@ class EvapVersionStore:
                     (rule_version, new_rev, _dump_json(effect_states), _dump_json(theta_by_effect), digest, now),
                 )
                 snap_id = int(cur.lastrowid)
+                if governance_payload is not None:
+                    gov_digest = _canonical_digest(
+                        {"governance": governance_payload, "rule_version": rule_version, "lock_rev": new_rev}
+                    )
+                    self._conn.execute(
+                        "INSERT INTO governance_snapshots (rule_version, lock_rev, governance_json, digest, created_ts) VALUES (?, ?, ?, ?, ?)",
+                        (rule_version, new_rev, _dump_json(governance_payload), gov_digest, now),
+                    )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -229,6 +249,7 @@ class EvapVersionStore:
     def mark_batch_retracted(
         self, batch_key: str, expected_lock_rev: int,
         updated_effect_states: dict[str, dict[str, Any]], updated_theta: dict[str, float],
+        governance_payload: dict[str, Any] | None = None,
     ) -> RetractionResult:
         now = time.time()
         with self._lock:
@@ -257,6 +278,14 @@ class EvapVersionStore:
                     "INSERT INTO fouling_snapshots (rule_version, lock_rev, effect_states_json, theta_json, digest, created_ts) VALUES (?, ?, ?, ?, ?, ?)",
                     (rule_version, new_rev, _dump_json(updated_effect_states), _dump_json(updated_theta), digest, now),
                 )
+                if governance_payload is not None:
+                    gov_digest = _canonical_digest(
+                        {"governance": governance_payload, "rule_version": rule_version, "lock_rev": new_rev}
+                    )
+                    self._conn.execute(
+                        "INSERT INTO governance_snapshots (rule_version, lock_rev, governance_json, digest, created_ts) VALUES (?, ?, ?, ?, ?)",
+                        (rule_version, new_rev, _dump_json(governance_payload), gov_digest, now),
+                    )
                 self._conn.execute("COMMIT")
             except Exception:
                 self._conn.execute("ROLLBACK")
@@ -291,3 +320,68 @@ class EvapVersionStore:
                 self._conn.execute("ROLLBACK")
                 raise
             return RollbackResult(prev_id, self.get_version(target_version_id), self._row_to_snapshot(snap_row) if snap_row else None, isolated)
+
+    def get_latest_governance_state(self, rule_version: str | None = None) -> dict[str, Any] | None:
+        """Return the newest persisted tube-governance payload for a rule version, if any."""
+        with self._lock:
+            target = rule_version or self.get_active_version().version_id
+            row = self._conn.execute(
+                "SELECT governance_json FROM governance_snapshots WHERE rule_version = ? ORDER BY snapshot_id DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            return json.loads(row["governance_json"]) if row is not None else None
+
+    def record_governance_adjudication(self, rule_version: str, record: dict[str, Any]) -> dict[str, Any]:
+        """Persist an adjudication evidence record idempotently (digest deduplication)."""
+        now = time.time()
+        digest = _canonical_digest({"adjudication": record, "rule_version": rule_version})
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                existing = self._conn.execute(
+                    "SELECT adjudication_id, digest, created_ts FROM governance_adjudications WHERE rule_version = ? AND digest = ?",
+                    (rule_version, digest),
+                ).fetchone()
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return {
+                        "adjudication_id": int(existing["adjudication_id"]),
+                        "rule_version": rule_version,
+                        "digest": str(existing["digest"]),
+                        "created_ts": float(existing["created_ts"]),
+                        "is_duplicate": True,
+                    }
+                cur = self._conn.execute(
+                    "INSERT INTO governance_adjudications (rule_version, record_json, digest, created_ts) VALUES (?, ?, ?, ?)",
+                    (rule_version, _dump_json(record), digest, now),
+                )
+                adjudication_id = int(cur.lastrowid)
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+            return {
+                "adjudication_id": adjudication_id,
+                "rule_version": rule_version,
+                "digest": digest,
+                "created_ts": now,
+                "is_duplicate": False,
+            }
+
+    def get_latest_adjudication(self, rule_version: str | None = None) -> dict[str, Any] | None:
+        """Return the newest persisted adjudication evidence record, if any."""
+        with self._lock:
+            target = rule_version or self.get_active_version().version_id
+            row = self._conn.execute(
+                "SELECT adjudication_id, rule_version, record_json, digest, created_ts FROM governance_adjudications WHERE rule_version = ? ORDER BY adjudication_id DESC LIMIT 1",
+                (target,),
+            ).fetchone()
+            if row is None:
+                return None
+            return {
+                "adjudication_id": int(row["adjudication_id"]),
+                "rule_version": str(row["rule_version"]),
+                "record": json.loads(row["record_json"]),
+                "digest": str(row["digest"]),
+                "created_ts": float(row["created_ts"]),
+            }

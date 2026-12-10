@@ -95,7 +95,12 @@ class CalandriaMerger:
             restored[eff_id] = tup
         self._state_by_version[rule.version_id] = restored
 
-    def build_batch_delta(self, norm_result: SyrupNormBatchResult, gate_report: InvertGateReport) -> dict[str, ScaledMomentTuple]:
+    def build_batch_delta(
+        self,
+        norm_result: SyrupNormBatchResult,
+        gate_report: InvertGateReport,
+        governance_weights: Mapping[str, float] | None = None,
+    ) -> dict[str, ScaledMomentTuple]:
         if norm_result.rule_version != self._rule.version_id or gate_report.rule_version != self._rule.version_id:
             raise CalandriaMergeError(f"Version mismatch building delta under {self._rule.version_id}")
         deltas: dict[str, ScaledMomentTuple] = {}
@@ -105,6 +110,10 @@ class CalandriaMerger:
             weight = gate_report.weight_for(sample.reading_id)
             if weight <= 0.0:
                 continue
+            if governance_weights is not None:
+                weight *= governance_weights.get(sample.reading_id, 1.0)
+                if weight <= 0.0:
+                    continue
             tup = self._sample_to_tuple(sample, weight)
             prev = deltas.get(sample.effect_id)
             deltas[sample.effect_id] = tup if prev is None else merge_scaled_tuples(prev, tup)
@@ -123,8 +132,18 @@ class CalandriaMerger:
             _quantize_int(w_dec * raw_grad, _DEC_GRAD), _quantize_int(w_dec, _DEC_WEIGHT),
         )
 
-    def build_shard_accumulator(self, shard_id: str, norm_result: SyrupNormBatchResult, gate_report: InvertGateReport) -> TubeShardAccumulator:
-        return TubeShardAccumulator(shard_id, self._rule.version_id, self.build_batch_delta(norm_result, gate_report))
+    def build_shard_accumulator(
+        self,
+        shard_id: str,
+        norm_result: SyrupNormBatchResult,
+        gate_report: InvertGateReport,
+        governance_weights: Mapping[str, float] | None = None,
+    ) -> TubeShardAccumulator:
+        return TubeShardAccumulator(
+            shard_id,
+            self._rule.version_id,
+            self.build_batch_delta(norm_result, gate_report, governance_weights),
+        )
 
     def merge_shards(self, shards: Sequence[TubeShardAccumulator]) -> dict[str, ScaledMomentTuple]:
         combined: dict[str, ScaledMomentTuple] = {}

@@ -100,3 +100,69 @@ class BenchMetrics:
             "mem_growth_ratio": round(self.mem_growth_ratio, 3),
             "linear_bounded": self.linear_bounded,
         }
+
+
+@dataclass(frozen=True)
+class GovernanceParityCase:
+    """Split-vs-whole alignment metrics for one degenerate-condition governance scenario."""
+
+    scenario: str
+    passed: bool
+    max_split_delta: float
+    max_noop_delta: float
+    active_count: int
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "scenario": self.scenario,
+            "passed": self.passed,
+            "max_split_delta": self.max_split_delta,
+            "max_noop_delta": self.max_noop_delta,
+            "active_count": self.active_count,
+        }
+
+
+@dataclass(frozen=True)
+class GovernanceParityReport:
+    """Aggregate governance alignment report across degenerate stream conditions."""
+
+    rule_version: str
+    profile_name: str
+    tolerance: float
+    all_passed: bool
+    cases: tuple[GovernanceParityCase, ...] = field(default_factory=tuple)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "profile_name": self.profile_name,
+            "tolerance": self.tolerance,
+            "all_passed": self.all_passed,
+            "cases": [c.to_dict() for c in self.cases],
+        }
+
+
+@dataclass(frozen=True)
+class GovernanceOverheadReport:
+    """Latency and peak-memory comparison of governed vs ungoverned streaming evaluation."""
+
+    rule_version: str
+    batch_size: int
+    baseline_points: tuple[MemoryScalingPoint, ...]
+    governed_points: tuple[MemoryScalingPoint, ...]
+    max_p95_ratio: float
+    max_mem_ratio: float
+    latency_within_budget: bool
+    memory_within_budget: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_version": self.rule_version,
+            "batch_size": self.batch_size,
+            "baseline_points": [p.to_dict() for p in self.baseline_points],
+            "governed_points": [p.to_dict() for p in self.governed_points],
+            "max_p95_ratio": round(self.max_p95_ratio, 3),
+            "max_mem_ratio": round(self.max_mem_ratio, 3),
+            "latency_within_budget": self.latency_within_budget,
+            "memory_within_budget": self.memory_within_budget,
+        }
